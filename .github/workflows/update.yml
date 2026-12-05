@@ -1,1 +1,37 @@
+name: Update CF IP lists (US + SG+US)
 
+on:
+  schedule:
+    # Every 6 hours (UTC). 00:00, 06:00, 12:00, 18:00 UTC = 08:00, 14:00, 20:00, 02:00 Asia/Shanghai
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run update script
+        run: python3 update.py
+
+      - name: Commit if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add best-cf-us.txt best-cf-us-top20.txt best-cf-sg-us.txt best-cf-sg-us-top20.txt
+          if git diff --cached --quiet; then
+            echo "No changes, nothing to commit."
+          else
+            git commit -m "auto update cf ips (US + SG+US) $(date -u +'%Y-%m-%d %H:%M UTC')"
+            git push
+          fi
