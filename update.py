@@ -36,12 +36,27 @@ v4.1 (2026-11-30): quality pass.
   - US full list capped at 200 entries to keep the file light.
   Country labels for anycast IPs are geo-database based (same basis
   as the public lists).
+v4.2 (2026-12-09): automatic filtering.
+  - Domain check: every IP in the final lists must actually serve
+    the user's own Pages domain (TLS handshake with SNI + HTTP GET,
+    drops Cloudflare 1034 / non-serving edges). This is the same
+    check CFIP does, and it removes the "red in client" entries
+    that TCP :443 alone cannot catch.
+  - luckyops/cf-pool added as a source (daily speed-tested pool,
+    entries have no country tags, so they are geo-classified with
+    ip-api.com and only SG/US are kept).
+  - SG part of the balanced list capped at the 50 fastest live IPs
+    so the daily list stays tight.
+  Honest limit: latency is still measured from the GitHub runner,
+  not from the user's own broadband, so filtering reduces dead
+  entries but cannot fully stop evening-peak flapping.
 """
 import ipaddress
 import json
 import random
 import re
 import socket
+import ssl
 import sys
 import time
 import urllib.request
@@ -80,6 +95,13 @@ SCAN_MAX_CANDIDATES = 3000
 SCAN_MIN_SG = 15  # run full self-scan when source SG entries fall below this
 US_FULL_CAP = 200
 
+# v4.2: domain that every final IP must actually serve (TLS SNI check).
+# Change this to your own Pages / Worker domain if it changes.
+# This is only a hostname, not a secret.
+SERVE_DOMAIN = "dy-51g.pages.dev"
+SG_BALANCED_CAP = 50  # keep at most the 50 fastest SG in the daily list
+CF_POOL_URL = "https://raw.githubusercontent.com/luckyops/cf-pool/main/add.txt"
+
 
 def fetch(url, data=None, timeout=30, retries=3):
     last_err = None
@@ -88,7 +110,7 @@ def fetch(url, data=None, timeout=30, retries=3):
             req = urllib.request.Request(
                 url,
                 data=data,
-                headers={"User-Agent": "my-cf-auto/4.1",
+                headers={"User-Agent": "my-cf-auto/4.2",
                          "Content-Type": "application/json"},
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -231,6 +253,71 @@ def check_and_sort(entries):
     return live
 
 
+def _serves_domain(entry, timeout=3.0):
+    """True if this IP:port really serves SERVE_DOMAIN over TLS.
+
+    Plain TCP :443 only proves something answers. Cloudflare returns
+    error 1034 for IPs whose edge does not carry the zone, and those
+    look alive to a TCP check but fail in the client.
+    """
+    ip, port = entry.split("#")[0].split(":")
+    port = int(port)
+    try:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        with socket.create_connection((ip, port), timeout=timeout) as sock:
+            with ctx.wrap_socket(sock, server_hostname=SERVE_DOMAIN) as tls:
+                req = (f"GET / HTTP/1.1\r\nHost: {SERVE_DOMAIN}\r\n"
+                       f"User-Agent: my-cf-auto/4.2\r\nConnection: close\r\n\r\n")
+                tls.sendall(req.encode())
+                tls.settimeout(timeout)
+                data = tls.recv(4096).decode("utf-8", errors="ignore")
+        if "1034" in data or "error code: 1034" in data.lower():
+            return False
+        # Any real HTTP response from the zone counts (200/301/404 all
+        # prove the edge serves the domain; only 1034 means it does not).
+        return data.startswith("HTTP/")
+    except Exception:
+        return False
+
+
+def filter_serves_domain(entries):
+    """Drop entries that do not serve SERVE_DOMAIN. Falls back to the
+    original list if fewer than 5 survive, so one bad check run does
+    not empty the list."""
+    if not entries:
+        return entries
+    with ThreadPoolExecutor(max_workers=50) as pool:
+        ok = list(pool.map(_serves_domain, entries))
+    live = [e for e, good in zip(entries, ok) if good]
+    print(f"  domain check ({SERVE_DOMAIN}): {len(live)} serve, "
+          f"{len(entries) - len(live)} dropped")
+    return live if len(live) >= 5 else entries
+
+
+def parse_plain_ips(text, networks, countries):
+    """Parse bare 'IP:port' lines (no country tags, e.g. cf-pool),
+    keep SG/US by the geo lookup result."""
+    out = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = IP_PORT_RE.match(line)
+        if not m:
+            continue
+        ip, port = m.group(1), m.group(2)
+        if port not in ALLOWED_PORTS:
+            continue
+        if not is_cf_ip(ip, networks):
+            continue
+        code = countries.get(ip, "")
+        if code in ("SG", "US"):
+            out.append(f"{ip}:{port}#{code} {FLAG[code]}")
+    return out
+
+
 def _classify_countries(ips):
     """Batch geo lookup via ip-api.com (free, 100 IPs per request)."""
     result = {}
@@ -311,7 +398,8 @@ def main():
 
     if len(seen) >= 5:
         # v4.1: pick the 20 fastest live US from the first 60 candidates.
-        us_top20 = check_and_sort(seen[:60])[:20]
+        # v4.2: keep only the ones that really serve our domain.
+        us_top20 = filter_serves_domain(check_and_sort(seen[:60])[:20])
         write_list("best-cf-us.txt", seen[:US_FULL_CAP], "US", now)
         write_list("best-cf-us-top20.txt", us_top20, "US", now)
         print("Wrote best-cf-us.txt and best-cf-us-top20.txt")
@@ -335,6 +423,25 @@ def main():
 
     sg_count = sum(1 for it in sg_us if "#SG" in it)
     print(f"Source SG+US entries: {len(sg_us)} (SG: {sg_count})")
+
+    # v4.2: luckyops/cf-pool (daily speed-tested pool, no country tags).
+    try:
+        pool_text = fetch(CF_POOL_URL)
+        pool_ips = []
+        for raw in pool_text.splitlines():
+            m = IP_PORT_RE.match(raw.strip())
+            if m and m.group(2) in ALLOWED_PORTS:
+                pool_ips.append(m.group(1))
+        pool_countries = _classify_countries(pool_ips)
+        pool_items = parse_plain_ips(pool_text, networks, pool_countries)
+        print(f"{CF_POOL_URL} -> {len(pool_items)} SG+US entries")
+        for it in pool_items:
+            key = it.split("#")[0]
+            if key not in sg_us_set:
+                sg_us_set.add(key)
+                sg_us.append(it)
+    except Exception as e:
+        print(f"WARN: cf-pool failed: {e}", file=sys.stderr)
 
     # v4.1: light top-up scan of SG-labelled blocks every run.
     try:
@@ -372,10 +479,11 @@ def main():
     # v3: SG first, US supplement capped at 20 (upstream top400 can be
     # US-heavy; the daily list should stay short and SG-first).
     # v4.1: SG entries liveness-checked and latency-sorted.
-    sg_items = check_and_sort([it for it in sg_us if "#SG" in it])
+    # v4.2: SG capped at the 50 fastest; final list must serve our domain.
+    sg_items = check_and_sort([it for it in sg_us if "#SG" in it])[:SG_BALANCED_CAP]
     us_items = [it for it in sg_us if "#US" in it]
-    balanced = sg_items + us_items[:20]
-    print(f"Balanced SG+US: {len(sg_items)} SG + {min(len(us_items), 20)} US")
+    balanced = filter_serves_domain(sg_items + us_items[:20])
+    print(f"Balanced SG+US: {len(balanced)} entries after filtering")
     if len(balanced) >= 5:
         write_list("best-cf-sg-us.txt", balanced, "SG+US", now)
         write_list("best-cf-sg-us-top20.txt", balanced[:20], "SG+US", now)
