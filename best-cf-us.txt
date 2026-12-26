@@ -1,4 +1,4 @@
-# 200 US cf ips aggregated at 2026-12-26 20:41 (Asia/Shanghai)
+# 200 US cf ips aggregated at 2026-12-27 02:37 (Asia/Shanghai)
 104.18.218.47:443#US 🇺🇸
 172.65.192.64:443#US 🇺🇸
 104.18.210.200:443#US 🇺🇸
